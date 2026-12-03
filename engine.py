@@ -14,7 +14,7 @@ FEATURES = {
     'defence': {'interceptions': .35, 'tacklesWon': .35, 'aerialDuelsWon': .3},
 }
 
-def rate(records, min_minutes=900):
+def rate(records, min_minutes=900, min_appearances=10):
     """Normalize within season/position; shrink towards 50 for limited minutes.
     A minimum 5-player reference cohort is required. Import ALL league clubs
     for a league-wide benchmark; importing City/Liverpool gives a local benchmark.
@@ -22,30 +22,49 @@ def rate(records, min_minutes=900):
     rows = []
     for r in records:
         mins = r['stats'].get('timePlayed')
-        if mins is None or mins < min_minutes:
-            continue
-        f = {k: None if r['stats'].get(k) is None else 90*r['stats'][k]/mins
+        appearances = r['stats'].get('appearances', r['stats'].get('gamesPlayed'))
+        if mins is not None:
+            if mins <= 0 or mins < min_minutes: continue
+            denominator, scale, basis = mins, 90, 'per90'
+        else:
+            if appearances is None or appearances < min_appearances: continue
+            denominator, scale, basis = appearances, 1, 'per_appearance'
+        # Early feed rows contain partial event counts. Do not treat those
+        # passes/tackles/shots as complete even when a number is supplied.
+        safe = {'goals', 'goalAssists'} if r['season'] < 2006 else None
+        f = {k: None if r['stats'].get(k) is None or (safe is not None and k not in safe)
+             else scale*r['stats'][k]/denominator
              for weights in FEATURES.values() for k in weights}
         # Save percentage, not raw saves, so busy keepers aren't rewarded merely
         # for facing many shots. Penalties and team context remain unadjusted.
         saves = r['stats'].get('savesMade')
         conceded = r['stats'].get('goalsConceded')
-        f['save_fraction'] = saves/(saves+conceded) if saves is not None and conceded is not None and saves+conceded > 0 else None
-        rows.append({**r, '_features': f})
+        f['save_fraction'] = saves/(saves+conceded) if r['season'] >= 2006 and saves is not None and conceded is not None and saves+conceded > 0 else None
+        rows.append({**r, '_features': f, 'rate_basis': basis})
+    cohorts = {}
+    for r in rows:
+        for key, value in r['_features'].items():
+            if value is not None:
+                cohorts.setdefault((r['season'],r['position'],r['rate_basis'],key),[]).append(value)
+    reference = {k:(len(v),statistics.mean(v),statistics.pstdev(v)) for k,v in cohorts.items()}
     for r in rows:
         ratings, coverage = {}, {}
         specs = {**FEATURES, 'keeping': {'save_fraction': 1}}
         for ability, weights in specs.items():
             terms, available = [], 0
             for key, weight in weights.items():
-                values = [x['_features'][key] for x in rows if x['season']==r['season'] and x['position']==r['position'] and x['_features'].get(key) is not None]
+                n, mu, sd = reference.get((r['season'],r['position'],r['rate_basis'],key),(0,0,0))
                 value = r['_features'].get(key)
-                if value is None or len(values) < 5:
+                if value is None or n < 5:
                     terms.append((50, weight))
                     continue
-                sd = statistics.pstdev(values)
-                z = (value-statistics.mean(values))/sd if sd else 0
-                shrink = r['stats']['timePlayed']/(r['stats']['timePlayed']+900)
+                z = (value-mu)/sd if sd else 0
+                exposure = r['stats'].get('timePlayed')
+                if exposure is not None:
+                    shrink = exposure/(exposure+900)
+                else:
+                    apps = r['stats'].get('appearances',r['stats'].get('gamesPlayed'))
+                    shrink = apps/(apps+10)
                 terms.append((max(10, min(90, 50+15*z*shrink)), weight))
                 available += weight
             ratings[ability] = sum(v*w for v,w in terms)/sum(weights.values())

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import time
+import threading
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
@@ -15,20 +16,25 @@ class PremierClient:
         self.cache = Path(cache)
         self.cache.mkdir(parents=True, exist_ok=True)
         self.ttl, self.interval, self.last = ttl, interval, 0
+        self._request_lock = threading.Lock()
+        self.quality_warnings = {}
 
     def get(self, path, params=None):
         url = BASE + path + ('?' + urlencode(params) if params else '')
         file = self.cache / (hashlib.sha256(url.encode()).hexdigest() + '.json')
         if file.exists() and time.time() - file.stat().st_mtime < self.ttl:
             return json.loads(file.read_text())['response']
-        time.sleep(max(0, self.interval - (time.monotonic() - self.last)))
-        self.last = time.monotonic()
+        with self._request_lock:
+            time.sleep(max(0, self.interval - (time.monotonic() - self.last)))
+            self.last = time.monotonic()
         try:
             with urlopen(Request(url, headers={'Accept': 'application/json', 'User-Agent': 'PLDraftResearch/0.1'}), timeout=30) as response:
                 data = json.load(response)
         except HTTPError as e:
             raise RuntimeError(f'Official feed returned HTTP {e.code}. Stop and retry later; no access-control bypass is attempted.') from e
-        file.write_text(json.dumps({'url': url, 'retrieved_at': time.time(), 'response': data}))
+        temporary = file.with_name(file.name + f'.{threading.get_ident()}.tmp')
+        temporary.write_text(json.dumps({'url': url, 'retrieved_at': time.time(), 'response': data}))
+        temporary.replace(file)
         return data
 
     def seasons(self):
@@ -52,7 +58,13 @@ class PremierClient:
             if not isinstance(data.get('data'), list) or 'pagination' not in data:
                 raise ValueError('Leaderboard schema changed')
             for row in data['data']:
-                meta, stats = row['playerMetadata'], row['stats']
+                meta, stats = row['playerMetadata'], row.get('stats') or {}
+                if not meta.get('id'):
+                    key=f'{season}/{club_id}'
+                    self.quality_warnings.setdefault(key,[]).append({
+                        'reason':'Unidentified source record excluded from draft pool',
+                        'source_record':row})
+                    continue
                 pid = str(meta['id'])
                 if pid in seen_players:
                     raise ValueError('Duplicate player: pagination or team filtering changed')
@@ -67,3 +79,19 @@ class PremierClient:
             seen_cursors.add(cursor)
             params['_next'] = cursor
         raise ValueError('Pagination safety limit exceeded')
+
+    def season_teams(self, season):
+        catalogue = {s['start_year']: s['id'] for s in self.seasons()}
+        path = f'/v1/competitions/8/seasons/{catalogue[int(season)]}/teams'
+        params, result, seen = {'_limit': 100}, [], set()
+        for _ in range(100):
+            data = self.get(path, params)
+            if not isinstance(data.get('data'), list):
+                raise ValueError('Season teams schema changed')
+            result.extend(data['data'])
+            cursor = data.get('pagination', {}).get('_next')
+            if not cursor:
+                return result
+            if cursor in seen: raise ValueError('Repeated teams cursor')
+            seen.add(cursor); params['_next'] = cursor
+        raise ValueError('Season teams pagination limit exceeded')
